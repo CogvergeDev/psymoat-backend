@@ -168,6 +168,35 @@ class AccountSecurityTests(unittest.TestCase):
             self.assertNotIn('password', value)
             self.assertFalse(any(key.startswith('password_reset_') for key in value))
 
+    def test_session_returns_fresh_progress_and_entitlements_from_one_private_read(self):
+        headers = self.headers()
+        self.users.update_item(
+            Key={'email': self.email},
+            UpdateExpression=(
+                'SET is_paid = :paid, exams_paid_for = :exams, completed_idx = :progress, '
+                'tests_submitted = :attempts, password_reset_digest = :digest'
+            ),
+            ExpressionAttributeValues={
+                ':paid': 'true', ':exams': ['exam'], ':progress': {'exam': {'module': [0, '1']}},
+                ':attempts': ['private-history'], ':digest': 'private-reset-state',
+            },
+        )
+        with patch.object(self.users, 'get_item', wraps=self.users.get_item) as reads:
+            response = self.client.get('/session?email=other@example.test', headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        reads.assert_called_once()
+        self.assertTrue(reads.call_args.kwargs['ConsistentRead'])
+        self.assertNotIn('tests_submitted', reads.call_args.kwargs['ExpressionAttributeNames'].values())
+        self.assertEqual(response.json, {
+            'email': self.email, 'fullName': 'Student', 'is_paid': True, 'plan_id': '',
+            'plan_valid_till': '', 'exams_paid_for': ['exam'], 'units_paid_for': [],
+            'completed_idx': {'exam': {'module': ['0', '1']}},
+        })
+        self.assertEqual(self.client.get('/session').status_code, 401)
+        self.assertEqual(self.change().status_code, 200)
+        self.assertEqual(self.client.get('/session', headers=headers).status_code, 401)
+
     def test_reset_single_use_sends_confirmation_and_expires_cookies(self):
         token, _ = self.issue()
         response = self.reset(token)
@@ -361,6 +390,7 @@ class AccountSecurityTests(unittest.TestCase):
         headers = self.headers()
         with patch.object(self.users, 'get_item', side_effect=ClientError({'Error': {'Code': 'Unavailable'}}, 'GetItem')):
             self.assertEqual(self.client.get('/protected', headers=headers).status_code, 503)
+            self.assertEqual(self.client.get('/session', headers=headers).status_code, 503)
 
     def test_real_cookie_sign_in_change_and_sign_in_again(self):
         self.app.config.update(JWT_TOKEN_LOCATION=['cookies'], JWT_COOKIE_SECURE=False)

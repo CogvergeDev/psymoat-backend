@@ -226,11 +226,25 @@ def create_payment_blueprint(db, gateway):
     @jwt_required()
     def reconcile_pending():
         email = get_jwt_identity()
+        data = request.get_json(silent=True)
+        saved_order_id = data.get('order_id') if isinstance(data, dict) else None
+        saved_order = None
+        if saved_order_id is not None:
+            try:
+                saved_order = intent_for(saved_order_id, email)
+            except ValueError:
+                # A stale browser hint must not prevent account-wide recovery.
+                pass
+        if saved_order and saved_order.get('status') == 'completed':
+            return jsonify(status='success', count=0, resolved_order_id=saved_order_id), 200
+
         # Only this user's pending orders, no global payment/user scans.
         recent = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
         pending = orders().query(IndexName=ORDER_INDEX,
             KeyConditionExpression=Key('pending_user').eq(email) & Key('created_at').gte(recent),
             ScanIndexForward=False, Limit=20).get('Items', [])
+        if saved_order and saved_order.get('status') == 'pending':
+            pending = [saved_order, *(row for row in pending if row['order_id'] != saved_order_id)]
         recovered = 0
         checked = 0
         for row in pending:
@@ -250,9 +264,14 @@ def create_payment_blueprint(db, gateway):
                     continue
                 raise
             checked += 1
-            _, code = reconcile(intent_for(row['order_id'], email), 'login_recovery')
+            intent = intent_for(row['order_id'], email)
+            if not intent:
+                continue
+            _, code = reconcile(intent, 'login_recovery')
             if code == 200:
                 recovered += 1
+                if row['order_id'] == saved_order_id:
+                    return jsonify(status='success', count=recovered, resolved_order_id=saved_order_id), 200
         return jsonify(status='success', count=recovered), 200
 
     @bp.route('/razorpay/webhook', methods=['POST'])

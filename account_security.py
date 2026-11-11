@@ -9,7 +9,7 @@ import secrets
 import time
 
 from botocore.exceptions import BotoCoreError, ClientError
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, g, jsonify, request
 from flask_jwt_extended import get_jwt, get_jwt_identity, jwt_required, unset_jwt_cookies
 
 from api_errors import api_error
@@ -19,6 +19,14 @@ from account_mail import (MailConfigurationError, RESET_SECONDS, drain, new_job,
 
 logger = logging.getLogger(__name__)
 RESET_MESSAGE = 'Reset request received. Reset links are sent only to registered email addresses.'
+SESSION_FIELDS = (
+    'email', 'fullName', 'is_paid', 'plan_id', 'plan_valid_till',
+    'exams_paid_for', 'units_paid_for', 'completed_idx',
+)
+SESSION_PROJECTION = {
+    f'#field{index}': field
+    for index, field in enumerate((*SESSION_FIELDS, 'password', 'password_changed_at'))
+}
 
 
 def password_version(user):
@@ -60,9 +68,16 @@ def install_account_security(app, db):
     @jwt.token_in_blocklist_loader
     def ended(_header, claims):
         try:
-            user = db.UserTable.get_item(Key={'email': claims['sub']}, ConsistentRead=True).get('Item')
+            is_session_request = request.endpoint == 'account.session'
+            projection = {
+                'ProjectionExpression': ', '.join(SESSION_PROJECTION),
+                'ExpressionAttributeNames': SESSION_PROJECTION,
+            } if is_session_request else {}
+            user = db.UserTable.get_item(Key={'email': claims['sub']}, ConsistentRead=True, **projection).get('Item')
             if not user or not user.get('password'):
                 return True
+            if is_session_request:
+                g.session_user = user
             if 'auth_version' in claims:
                 return not hmac.compare_digest(str(claims['auth_version']), password_version(user))
             return bool(user.get('password_changed_at') and claims.get('auth_issued_at', claims.get('iat', 0)) <= user['password_changed_at'])
@@ -72,6 +87,21 @@ def install_account_security(app, db):
             raise SessionStoreUnavailable() from None
 
     bp = Blueprint('account', __name__)
+
+    @bp.get('/session')
+    @jwt_required()
+    def session():
+        user = g.session_user
+        return jsonify(
+            email=user['email'],
+            fullName=user.get('fullName', ''),
+            is_paid=user.get('is_paid') in (True, 'true', 'True', 1),
+            plan_id=user.get('plan_id') or '',
+            plan_valid_till=user.get('plan_valid_till') or '',
+            exams_paid_for=user.get('exams_paid_for') or [],
+            units_paid_for=user.get('units_paid_for') or [],
+            completed_idx=user.get('completed_idx') or {},
+        )
 
     @app.errorhandler(SessionStoreUnavailable)
     def session_unavailable(_error):
@@ -238,7 +268,8 @@ def install_account_security(app, db):
     def retry_on_account_traffic(response):
         # Run a bounded attempt in the request worker, never a daemon thread.
         # Password mutation routes attempt their own committed email instead.
-        if request.path in ('/login', '/get-user', '/test') and response.status_code == 200:
+        # Dashboard visits can retry mail during recovery, after session verification.
+        if request.path in ('/login', '/get-user', '/test', '/razorpay/orders/reconcile') and response.status_code == 200:
             try:
                 if take_limit(db, 'outbox-drain', 'global', 1, 15):
                     drain(db, limit=1)

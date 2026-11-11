@@ -90,9 +90,29 @@ class PaymentRecoveryTests(unittest.TestCase):
         self.assertFalse(self.complete(**monthly).json['applied'])
         self.assertEqual(self.user()['plan_valid_till'], user['plan_valid_till'])
     def test_lost_callback_recovers_on_login(self):
-        self.create(); r=self.post('orders/reconcile'); self.assertEqual(r.status_code,200); self.assertEqual(r.json['count'],1)
+        self.create(); r=self.post('orders/reconcile'); self.assertEqual(r.status_code,200); self.assertEqual(r.json,{'status':'success','count':1})
         self.assertTrue(self.user()['is_paid']); self.assertEqual(set(self.user()['exams_paid_for']),{'qjPZtz_lecs','qjPZtz_mocks'}); self.assertEqual(self.user()['password'],'private-unchanged-hash')
         self.assertTrue(self.payments.get_item(Key={'payment_id':'pay_test'})['Item']['entitlement_applied']); self.assertNotIn('pending_user',self.orders.get_item(Key={'order_id':'order_test'})['Item'])
+    def test_background_recovery_checks_saved_order_without_rotating_session(self):
+        self.create()
+        self.orders.update_item(
+            Key={'order_id': 'order_test'}, UpdateExpression='SET created_at = :created',
+            ExpressionAttributeValues={':created': (datetime.now(timezone.utc) - timedelta(days=100)).isoformat()},
+        )
+        self.assertEqual(self.post('orders/reconcile').json, {'status': 'success', 'count': 0})
+        payload = {'order_id': 'order_test'}
+        self.assertEqual(self.post('orders/reconcile', payload, 'other@test.com').json, {'status': 'success', 'count': 0})
+        self.gateway.order.payments.assert_not_called()
+        response = self.post('orders/reconcile', payload)
+        self.assertEqual(response.json, {'status': 'success', 'count': 1, 'resolved_order_id': 'order_test'})
+        self.assertNotIn('Set-Cookie', response.headers)
+        self.assertTrue(self.user()['is_paid'])
+        self.gateway.order.payments.reset_mock()
+        response = self.post('orders/reconcile', payload)
+        self.assertEqual(response.json['resolved_order_id'], 'order_test')
+        self.assertEqual(response.json['count'], 0)
+        self.gateway.order.payments.assert_not_called()
+
     def test_callback_and_webhook_replays_extend_only_once(self):
         self.create(); self.assertEqual(self.complete().status_code,200); expiry=self.user()['plan_valid_till']
         for r in [self.complete(),self.webhook(),self.webhook('order.paid')]:
