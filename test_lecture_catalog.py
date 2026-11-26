@@ -111,6 +111,35 @@ class CatalogTests(unittest.TestCase):
         self.assertIsNone(content['lectures'][0]['unit_id'])
         self.assertEqual(self.count('june'),1)
 
+    def test_instructor_collection_keeps_series_papers_units_and_canonical_placements(self):
+        for lid, folder, unit, section in [('bio','june','research','paper-2'), ('logic','december','teaching','paper-1')]:
+            self.lecture(lid,instructor_details={'name':'Snehal Jog'})
+            self.catalog.assign(lid,'exam',self.placement(folder=folder,unit=unit,section=section))
+        self.lecture('other'); self.catalog.assign('other','exam',self.placement())
+        self.catalog.table.put_item(Item={'pk':'EXAM#exam','sk':'folders#snehal','kind':'folders','id':'snehal',
+            'exam_id':'exam','name':"Prof Snehal Jog's Lectures",'order':3,'active':True,
+            'collection_instructor':'Snehal Jog','collection_lecture_ids':['bio','logic','other','deleted','bio']})
+        with patch.object(self.db.LectureTable,'scan',side_effect=AssertionError('No lecture scans')):
+            content=self.catalog.folder_content('exam','snehal')
+        self.assertEqual({r['lecture_id'] for r in content['lectures']},{'bio','logic'})
+        self.assertEqual({s['id'] for s in content['series']},{'june','december'})
+        self.assertEqual({r['series_id'] for r in content['lectures']},{'june','december'})
+        self.assertEqual({r['section_id'] for r in content['lectures']},{'paper-1','paper-2'})
+        self.assertEqual({r['unit_id'] for r in content['lectures']},{'research','teaching'})
+        self.assertTrue(all(r['folder_id']=='snehal' and 'yt_link' not in r for r in content['lectures']))
+        self.assertEqual(self.catalog.placement('bio')['folder_id'],'june')
+        self.assertEqual([r['lecture_id'] for r in self.catalog.folder_content('exam','snehal','paper-1')['lectures']],['logic'])
+        with self.assertRaises(ValueError):
+            self.catalog.assign('bio','exam',self.placement(folder='snehal'))
+
+        self.catalog.assign('bio','exam',self.placement(folder='december',unit='statistics'))
+        moved=next(r for r in self.catalog.folder_content('exam','snehal')['lectures'] if r['lecture_id']=='bio')
+        self.assertEqual((moved['series_id'],moved['unit_id']),('december','statistics'))
+        self.catalog.delete_lecture('logic')
+        self.assertEqual([r['lecture_id'] for r in self.catalog.folder_content('exam','snehal')['lectures']],['bio'])
+        self.catalog.save_entity('exam','folders',{'name':'December','active':False},'december')
+        self.assertEqual(self.catalog.folder_content('exam','snehal')['lectures'],[])
+
     def test_hide_folder_and_prevent_deleting_referenced_unit(self):
         self.lecture(); self.catalog.assign('lecture','exam',self.placement())
         with self.assertRaises(ValueError): self.catalog.delete_entity('exam','units','research')

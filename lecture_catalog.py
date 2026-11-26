@@ -177,6 +177,8 @@ class Catalog:
         unit = self.entity(exam, "units", unit_id) if unit_id else None
         if not folder or not section or (unit_id and not unit):
             raise ValueError("Choose an existing folder and section, plus a valid unit when one is selected")
+        if "collection_lecture_ids" in folder:
+            raise ValueError("Choose the lecture's original series, not an instructor collection")
         if unit and unit["section_id"] != section["id"]:
             raise ValueError("The unit belongs to another section")
         return {"exam_id": exam, "folder_id": folder["id"], "section_id": section["id"], "unit_id": unit["id"] if unit else None,
@@ -284,20 +286,30 @@ class Catalog:
         if not folder or (not admin and not folder.get("active", True)):
             raise ValueError("Folder is unavailable")
         prefix = f"LECTURE#{identifier(section_id)}#" if section_id else "LECTURE#"
-        placements = self.query(f"FOLDER#{exam}#{identifier(folder_id)}", prefix)
+        series = []
+        if "collection_lecture_ids" in folder:
+            # Follow canonical placements so edits, moves and deletions are reflected
+            # without moving or copying recordings out of their original series.
+            ids = list(dict.fromkeys(identifier(lid) for lid in folder["collection_lecture_ids"]))
+            pointers = self.batch_items(self.table.name,
+                [{"pk": f"LECTURE#{lid}", "sk": "PLACEMENT"} for lid in ids])
+            sources = {f["id"]: f for f in meta["folders"]}
+            placements = []
+            for p in pointers:
+                source = sources.get(p.get("folder_id"))
+                if p.get("exam_id") != exam or not source or not source.get("active", True):
+                    continue
+                if section_id and p.get("section_id") != section_id:
+                    continue
+                placements.append(dict(p, series_id=p["folder_id"], folder_id=folder_id))
+            source_ids = {p["series_id"] for p in placements}
+            series = [f for f in meta["folders"] if f["id"] in source_ids]
+        else:
+            placements = self.query(f"FOLDER#{exam}#{identifier(folder_id)}", prefix)
         # Batch only this folder/section's IDs; never read the entire exam's lectures.
-        lectures = {}
-        for offset in range(0, len(placements), 100):
-            pending = {self.db.LectureTable.name: {"Keys": [{"lecture_id": x["lecture_id"]} for x in placements[offset:offset + 100]],
-                "ProjectionExpression": "lecture_id, exam_id, title, instructor_details, date_time_of_zoom_lec, yt_link"}}
-            for attempt in range(5):
-                response = self.db.dynamodb_resource.batch_get_item(RequestItems=pending)
-                lectures.update({x["lecture_id"]: x for x in response.get("Responses", {}).get(self.db.LectureTable.name, [])})
-                pending = response.get("UnprocessedKeys", {})
-                if not pending:
-                    break
-            if pending:
-                raise RuntimeError("Some recordings could not be loaded. Please retry.")
+        lectures = {x["lecture_id"]: x for x in self.batch_items(self.db.LectureTable.name,
+            [{"lecture_id": x["lecture_id"]} for x in placements],
+            "lecture_id, exam_id, title, instructor_details, date_time_of_zoom_lec, yt_link")}
         units = {x["id"]: x for x in meta["units"]}
         sections = {x["id"]: x for x in meta["sections"]}
         result = []
@@ -310,6 +322,8 @@ class Catalog:
                 continue
             title = p["display_title"]
             instructor = lecture.get("instructor_details") or {}
+            if folder.get("collection_instructor") and instructor.get("name", "").strip().casefold() != folder["collection_instructor"].strip().casefold():
+                continue
             if search.casefold() not in f"{title} {instructor.get('name', '')} {units.get(p.get('unit_id'), {}).get('name', '')}".casefold():
                 continue
             result.append(dict(public(p), title=title, instructor_details=instructor,
@@ -318,7 +332,27 @@ class Catalog:
                                    x.get("unit_id") or "", x["order"], x["lecture_number"] or 0, x["lecture_id"]))
         if not admin:
             meta["folders"] = [f for f in meta["folders"] if f.get("active", True)]
-        return dict(meta, folder=folder, lectures=result)
+        if "collection_lecture_ids" in folder:
+            present = {p["series_id"] for p in result}
+            series = [s for s in series if s["id"] in present]
+        return dict(meta, folder=folder, lectures=result, series=series)
+
+    def batch_items(self, table_name, keys, projection=None):
+        items = []
+        for offset in range(0, len(keys), 100):
+            options = {"Keys": keys[offset:offset + 100], "ConsistentRead": True}
+            if projection:
+                options["ProjectionExpression"] = projection
+            pending = {table_name: options}
+            for attempt in range(5):
+                response = self.db.dynamodb_resource.batch_get_item(RequestItems=pending)
+                items.extend(response.get("Responses", {}).get(table_name, []))
+                pending = response.get("UnprocessedKeys", {})
+                if not pending:
+                    break
+            if pending:
+                raise RuntimeError("Some recordings could not be loaded. Please retry.")
+        return items
 
     def delete_lecture(self, lecture_id):
         lecture_id = identifier(lecture_id)
